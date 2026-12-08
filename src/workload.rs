@@ -57,6 +57,7 @@ pub async fn run_worker(
     // absolute send schedule → drift-corrected rate limiting (see rate-limit block below)
     let mut next_send = Instant::now();
 
+    let mut since_reconnect = 0u64;
     while Instant::now() < deadline {
         if pipeline == 1 {
             let is_set = pick_set(&mut rng);
@@ -77,7 +78,10 @@ pub async fn run_worker(
                     stats.record(is_set, us, miss);
                     rt.record(idx, us.as_micros() as u64, !is_set, miss);
                 }
-                Err(_) => stats.record_err(is_set),
+                Err(e) => {
+                    stats.record_err(is_set);
+                    stats.classify_error(&e, 1);
+                }
             }
         } else {
             let mut pipe = redis::pipe();
@@ -112,12 +116,34 @@ pub async fn run_worker(
                         rt.record(idx, us, !*k, miss);
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    stats.classify_error(&e, kinds.len() as u64);
                     for k in &kinds {
                         stats.record_err(*k);
                     }
                 }
             }
+        }
+
+        since_reconnect += pipeline as u64;
+        if args.reconnect_interval > 0
+            && since_reconnect >= args.reconnect_interval
+            && Instant::now() < deadline
+        {
+            let transport = conn.transport();
+            drop(conn);
+            let start = Instant::now();
+            let result = crate::conn::connect_for_worker(&args, transport.clone(), true).await;
+            transport.stats.reconnect(start.elapsed(), result.is_ok());
+            match result {
+                Ok(next) => conn = next,
+                Err(e) => {
+                    stats.connection_errors += 1;
+                    eprintln!("worker {idx} reconnect failed: {e:#}");
+                    break;
+                }
+            }
+            since_reconnect = 0;
         }
 
         // rate limit: absolute schedule, drift-corrected, deadline-bounded.

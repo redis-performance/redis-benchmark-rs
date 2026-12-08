@@ -5,6 +5,10 @@ use std::time::Duration;
 
 /// Per-worker (and, after merge, aggregate) counters + latency histograms.
 pub struct WorkerStats {
+    pub transport: Option<serde_json::Value>,
+    pub connection_errors: u64,
+    pub command_io_errors: u64,
+    pub command_redis_errors: u64,
     pub gets: u64,
     pub get_hits: u64,
     pub get_miss: u64,
@@ -18,6 +22,10 @@ pub struct WorkerStats {
 impl WorkerStats {
     pub fn new() -> Self {
         Self {
+            transport: None,
+            connection_errors: 0,
+            command_io_errors: 0,
+            command_redis_errors: 0,
             gets: 0,
             get_hits: 0,
             get_miss: 0,
@@ -53,7 +61,18 @@ impl WorkerStats {
         }
     }
 
+    pub fn classify_error(&mut self, error: &redis::RedisError, commands: u64) {
+        if error.is_io_error() {
+            self.command_io_errors += commands;
+        } else {
+            self.command_redis_errors += commands;
+        }
+    }
+
     pub fn merge(&mut self, o: &WorkerStats) {
+        self.connection_errors += o.connection_errors;
+        self.command_io_errors += o.command_io_errors;
+        self.command_redis_errors += o.command_redis_errors;
         self.gets += o.gets;
         self.get_hits += o.get_hits;
         self.get_miss += o.get_miss;
@@ -85,10 +104,15 @@ struct CmdReport {
 
 #[derive(Serialize)]
 struct Report {
+    transport: Option<serde_json::Value>,
+    configuration: serde_json::Value,
     runtime_secs: f64,
     total_ops: u64,
     total_ops_per_sec: f64,
     total_errors: u64,
+    connection_errors: u64,
+    command_io_errors: u64,
+    command_redis_errors: u64,
     gets: CmdReport,
     sets: CmdReport,
 }
@@ -175,12 +199,69 @@ pub fn report(agg: &WorkerStats, args: &Args, actual_secs: f64) -> anyhow::Resul
         }
     }
 
+    if args.tls {
+        if let Some(transport) = &agg.transport {
+            println!("TLS requested: provider={} protocols={} groups={} suites={} session_reuse={} verify={}",
+                args.tls_provider, args.tls_protocols.as_deref().unwrap_or("default"),
+                args.tls_groups.as_deref().unwrap_or("default"), args.tls_ciphersuites.as_deref().unwrap_or("default"),
+                args.tls_session_reuse, !args.tls_skip_verify);
+            let h = &transport["handshakes"];
+            println!("TLS handshakes: {} started, {} full, {} resumed, {} failed, {} unfinished, {} unknown kind",
+                h["started"], h["full"], h["resumed"], h["failed"], h["unfinished"], h["unknown_kind"]);
+            for field in [
+                "latency_us",
+                "repeat_handshake_latency_us",
+                "full_latency_us",
+                "resumed_latency_us",
+                "failed_latency_us",
+            ] {
+                print_tls_latency(field, &h[field]);
+            }
+            println!("TLS negotiated: {}", transport["negotiated"]);
+            println!(
+                "Connection failures: {} TCP, {} Redis setup, {} worker opens",
+                transport["tcp_failed"], transport["redis_setup_failed"], agg.connection_errors
+            );
+            println!(
+                "Worker reconnects (end-to-end connection timing): {}",
+                transport["worker_reconnects"]
+            );
+            if args.cluster_mode {
+                println!("Automatic cluster reconnect counts: unavailable; their TLS handshakes are included above");
+            }
+            println!(
+                "TLS per-second buckets (by handshake completion): {}",
+                transport["seconds_by_handshake_completion"]
+            );
+        }
+    }
     if let Some(path) = &args.json_out_file {
         let rep = Report {
+            transport: agg.transport.clone(),
+            configuration: serde_json::json!({
+                "client_version": env!("CARGO_PKG_VERSION"), "rustc": env!("BENCH_RUSTC"),
+                "lockfile_dependencies": env!("BENCH_DEPS"), "aws_lc_compiled": cfg!(feature = "aws-lc-rs"), "architecture": std::env::consts::ARCH,
+                "os": std::env::consts::OS, "tls": args.tls,
+                "provider": if args.tls { Some(&args.tls_provider) } else { None },
+                "requested_groups": args.tls_groups, "requested_protocols": args.tls_protocols,
+                "requested_ciphersuites": args.tls_ciphersuites, "session_reuse": args.tls_session_reuse,
+                "certificate_verification": args.tls.then_some(!args.tls_skip_verify), "custom_ca": args.cacert,
+                "mtls": args.cert.is_some(), "host": args.host, "port": args.port,
+                "cluster_mode": args.cluster_mode, "threads": args.threads, "connections_per_thread": args.connections,
+                "ratio": args.ratio, "key_pattern": format!("{:?}", args.key_pattern),
+                "key_prefix": args.key_prefix, "key_minimum": args.key_minimum, "key_maximum": args.key_maximum,
+                "data_size": args.data_size, "expiry_range": args.expiry_range, "pipeline": args.pipeline,
+                "rate_limiting": args.rate_limiting, "test_time": args.test_time, "resp": args.resp,
+                "reconnect_interval": args.reconnect_interval, "connect_timeout": args.connect_timeout,
+                "server_crypto_library": "unavailable via Redis INFO; record server build independently"
+            }),
             runtime_secs: secs,
             total_ops,
             total_ops_per_sec: total_ops as f64 / secs,
             total_errors: errs,
+            connection_errors: agg.connection_errors,
+            command_io_errors: agg.command_io_errors,
+            command_redis_errors: agg.command_redis_errors,
             gets,
             sets,
         };
@@ -188,6 +269,23 @@ pub fn report(agg: &WorkerStats, args: &Args, actual_secs: f64) -> anyhow::Resul
         eprintln!("wrote {path}");
     }
     Ok(())
+}
+
+fn print_tls_latency(label: &str, value: &serde_json::Value) {
+    print!(
+        "TLS {label}: {} observations, max {} us",
+        value["observations"], value["max_us"]
+    );
+    if let Some(pcts) = value["percentiles"].as_object() {
+        for (p, v) in pcts {
+            if v["sufficient_samples"] == true {
+                print!(" {p}={} us", v["value_us"]);
+            } else {
+                print!(" {p}=unavailable (needs {} samples)", v["required_samples"]);
+            }
+        }
+    }
+    println!();
 }
 
 fn print_row(name: &str, r: &CmdReport, errs: u64, show_hitmiss: bool) {

@@ -3,6 +3,8 @@ pub mod conn;
 pub mod keygen;
 pub mod realtime;
 pub mod stats;
+pub mod tls;
+pub mod transport_stats;
 pub mod workload;
 
 use realtime::Realtime;
@@ -13,6 +15,8 @@ use std::time::{Duration, Instant};
 /// Run the benchmark to completion and emit the report. Returns the aggregate
 /// stats so callers (tests) can assert on them.
 pub async fn run(mut args: cli::Args) -> anyhow::Result<stats::WorkerStats> {
+    args.validate()?;
+    let transport = conn::Transport::new(&args)?;
     // Multi-key pipelines cross slots in cluster mode → CROSSSLOT. Force depth 1.
     if args.cluster_mode && args.pipeline > 1 {
         eprintln!(
@@ -89,9 +93,10 @@ pub async fn run(mut args: cli::Args) -> anyhow::Result<stats::WorkerStats> {
         let args = args.clone();
         let realtime = realtime.clone();
         let conn_ok = conn_ok.clone();
+        let transport = transport.clone();
         handles.push(tokio::spawn(async move {
             let seed = 0x9E3779B97F4A7C15u64.wrapping_mul(i as u64 + 1);
-            match conn::connect(&args).await {
+            match conn::connect_with(&args, transport).await {
                 Ok(c) => {
                     conn_ok.fetch_add(1, Ordering::Relaxed);
                     workload::run_worker(c, (*args).clone(), seed, i, total, deadline, realtime)
@@ -99,7 +104,9 @@ pub async fn run(mut args: cli::Args) -> anyhow::Result<stats::WorkerStats> {
                 }
                 Err(e) => {
                     eprintln!("connection {i} failed: {e:#}");
-                    stats::WorkerStats::new()
+                    let mut stats = stats::WorkerStats::new();
+                    stats.connection_errors = 1;
+                    stats
                 }
             }
         }));
@@ -107,18 +114,38 @@ pub async fn run(mut args: cli::Args) -> anyhow::Result<stats::WorkerStats> {
 
     let mut agg = stats::WorkerStats::new();
     for h in handles {
-        if let Ok(s) = h.await {
-            agg.merge(&s);
+        match h.await {
+            Ok(s) => agg.merge(&s),
+            Err(e) => {
+                eprintln!("worker failed: {e}");
+                agg.connection_errors += 1;
+            }
         }
     }
     if let Some(t) = ticker {
         let _ = t.await;
     }
 
+    agg.transport = Some(transport.stats.snapshot(&args.percentiles()));
+    let actual_secs = run_start.elapsed().as_secs_f64();
+    stats::report(&agg, args.as_ref(), actual_secs)?;
     if conn_ok.load(Ordering::Relaxed) == 0 {
         anyhow::bail!("all {total} connection(s) failed — check host/port/TLS/auth");
     }
-    let actual_secs = run_start.elapsed().as_secs_f64();
-    stats::report(&agg, args.as_ref(), actual_secs)?;
+    if args.tls
+        && agg
+            .transport
+            .as_ref()
+            .and_then(|r| r["handshakes"]["failed"].as_u64())
+            .unwrap_or(0)
+            > 0
+    {
+        anyhow::bail!("one or more TLS handshakes failed; see transport results (including cluster discovery/reconnects)");
+    }
+    anyhow::ensure!(
+        agg.connection_errors == 0,
+        "{} worker connection errors; see transport results",
+        agg.connection_errors
+    );
     Ok(agg)
 }

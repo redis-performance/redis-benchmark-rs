@@ -28,3 +28,49 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: make ci   # fmt-check + lint + test + build-musl (see Makefile)
+
+  tls:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [ring, aws-lc-rs]
+    env:
+      # Pin a source revision that actually implements tls-groups. Redis 8.8.0
+      # does not; the acceptance harness also verifies CONFIG GET tls-groups.
+      REDIS_SOURCE_REF: 58954a2c900ad7456b1e65365e450a059faee9e4
+    steps:
+      - name: Install build and fixture tools (OpenSSL 3.5)
+        run: apt-get update && apt-get install -y build-essential cmake clang pkg-config libssl-dev openssl curl ca-certificates git python3
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build verified Redis TLS fixture
+        shell: bash
+        run: |
+          mkdir -p target/redis-fixture
+          curl --fail --location "https://github.com/redis/redis/archive/${REDIS_SOURCE_REF}.tar.gz" | tar xz --strip-components=1 -C target/redis-fixture
+          GIT_CEILING_DIRECTORIES="$PWD/target" make -C target/redis-fixture/src -j2 redis-server BUILD_TLS=yes MALLOC=libc
+          openssl version
+      - name: Test release feature graph and actual TLS transports
+        shell: bash
+        run: |
+          flags=()
+          fixture_flags=()
+          if [ '${{ matrix.provider }}' = aws-lc-rs ]; then
+            flags=(--features aws-lc-rs)
+            fixture_flags=(--aws-lc)
+          fi
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets "${flags[@]}" -- -D warnings
+          cargo test --locked --release "${flags[@]}" --lib --test tls_transport
+          cargo build --locked --release "${flags[@]}"
+          python3 tests/tls_redis.py --binary target/release/redis-benchmark-rs --redis-server target/redis-fixture/src/redis-server "${fixture_flags[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tls-${{ matrix.provider }}
+          path: target/tls-acceptance

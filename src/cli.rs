@@ -63,6 +63,34 @@ pub struct Args {
     #[arg(long)]
     pub key: Option<String>,
 
+    /// TLS crypto provider (AWS-LC requires the aws-lc-rs Cargo feature)
+    #[arg(long, default_value = "ring", value_parser = ["ring", "aws-lc-rs"])]
+    pub tls_provider: String,
+
+    /// Colon-separated named groups. One name enforces a strict offer.
+    #[arg(long)]
+    pub tls_groups: Option<String>,
+
+    /// Comma-separated protocols: TLSv1.2,TLSv1.3 (case insensitive)
+    #[arg(long)]
+    pub tls_protocols: Option<String>,
+
+    /// Colon-separated TLS 1.3 cipher suite names
+    #[arg(long, alias = "tls-ciphers")]
+    pub tls_ciphersuites: Option<String>,
+
+    /// TLS session policy: shared per-run cache or disabled (full handshakes)
+    #[arg(long, default_value = "enabled", value_parser = ["enabled", "disabled"])]
+    pub tls_session_reuse: String,
+
+    /// Timeout for each TCP, TLS and Redis setup phase in seconds
+    #[arg(long, default_value_t = 1.0)]
+    pub connect_timeout: f64,
+
+    /// Reopen the worker connection after this many commands (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub reconnect_interval: u64,
+
     /// Username for AUTH (ACL); omit for the default user
     #[arg(long)]
     pub user: Option<String>,
@@ -175,6 +203,41 @@ impl Args {
 
     /// Validate all inputs up front; returns a clear error for bad values/combos.
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.connect_timeout.is_finite()
+                && self.connect_timeout > 0.0
+                && std::time::Duration::try_from_secs_f64(self.connect_timeout).is_ok(),
+            "--connect-timeout must be finite and > 0"
+        );
+        anyhow::ensure!(
+            self.tls
+                || !(self.tls_skip_verify
+                    || self.cacert.is_some()
+                    || self.cert.is_some()
+                    || self.key.is_some()
+                    || self.tls_groups.is_some()
+                    || self.tls_protocols.is_some()
+                    || self.tls_ciphersuites.is_some()
+                    || self.tls_provider != "ring"
+                    || self.tls_session_reuse != "enabled"),
+            "TLS settings require --tls"
+        );
+        anyhow::ensure!(
+            self.cert.is_some() == self.key.is_some(),
+            "--cert and --key must be supplied together"
+        );
+        anyhow::ensure!(
+            !(self.tls_skip_verify && self.cacert.is_some()),
+            "--cacert conflicts with --tls-skip-verify"
+        );
+        anyhow::ensure!(
+            ["enabled", "disabled"].contains(&self.tls_session_reuse.as_str()),
+            "invalid --tls-session-reuse"
+        );
+        anyhow::ensure!(
+            ["ring", "aws-lc-rs"].contains(&self.tls_provider.as_str()),
+            "invalid --tls-provider"
+        );
         self.parse_ratio()?;
         self.expiry()?;
         anyhow::ensure!(self.threads > 0, "--threads must be > 0");
@@ -189,7 +252,10 @@ impl Args {
             let p: f64 = tok
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid --print-percentiles entry '{tok}'"))?;
-            anyhow::ensure!(p > 0.0 && p < 100.0, "percentile {p} must be in (0, 100)");
+            anyhow::ensure!(
+                (0.0..=100.0).contains(&p),
+                "percentile {p} must be in [0, 100]"
+            );
         }
         Ok(())
     }
